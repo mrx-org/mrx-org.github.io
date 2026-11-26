@@ -6,12 +6,13 @@
 ::   1. inbox  : every .seq in V:\inbox (oldest name first) is copied to the
 ::               scanner's dated folder, appended to control.txt in front of the
 ::               trailing "wait", and moved to V:\measurement\<date> as a record.
-::   2. results: every measured job whose <name>.seq.done is there is moved,
-::               as a set, to the same dated folder on the share:
+::   2. results: for every .seq line of control.txt below the scanner's
+::               measurement folder, its results are looked for next to it, by
+::               path (so a job measured past midnight is found in its own
+::               day's folder). A set is moved once its <name>.seq.done is
+::               there, to the same relative path on the share:
 ::               <name>.seq.npy and <name>.seq.scans.npy first, the .seq.done
 ::               last. A set on the share is complete once its .seq.done is.
-::               Today's and yesterday's folder are searched (a job measured
-::               just before midnight leaves its set in yesterday's).
 ::               A <name>.seq.error (the sequence could not measure the job) is
 ::               moved on its own, at once: a .done may follow much later or
 ::               never. A set or .error whose name is already on the share is
@@ -19,14 +20,20 @@
 ::   3. status : control.txt, position.txt and a heartbeat are copied to
 ::               V:\status, so the PC with the script knows what the scanner does.
 ::
-:: Start this BEFORE the Pulseq interpreter (or while it is stopped): it archives
-:: control.txt and starts a fresh one with position 0.
-:: Stop with CTRL+C.
+:: Stop with CTRL+C, start again whenever: it carries on where it was.
+:: control.txt and position.txt are kept as they are (only created if missing,
+:: and a trailing "wait" added if the last line is not one), so the jobs not
+:: yet read are still measured and the last measured job's data is still
+:: collected. At start it shows the position and the lines not yet read.
 ::
-:: Usage: sync.bat [share] [pulseq folder]
+:: Usage: sync.bat [share] [pulseq folder] [--reset]
 ::   share         : the share as the scanner PC sees it        (generic default V:)
 ::   pulseq folder : the interpreter's folder, with seq-files\measurement and
 ::                   control below it  (generic default: the Siemens CustomerSeq\pulseq)
+::   --reset       : the old fresh start: control.txt is archived and starts
+::                   again as "wait" with position 0. Lines not yet read are
+::                   dropped, and the data of the job measured last is never
+::                   collected. Only with the interpreter stopped. Not remembered.
 :: What is given is remembered in the user environment variables MRX_SYNC_SHARE
 :: and MRX_SYNC_PULSEQ and used on the next start. Order: argument, variable,
 :: generic default. At start it prints the command with every setting typed in.
@@ -34,20 +41,41 @@
 setlocal EnableExtensions DisableDelayedExpansion
 title mrx sync
 
+:: --- Arguments: two paths in this order, --reset anywhere ------------------
+:: (No parenthesized blocks: a ")" in a path would end them.)
+set "ARG1="
+set "ARG2="
+set "RESET="
+:args
+if "%~1"=="" goto args_done
+if /i "%~1"=="--reset" goto arg_reset
+if not defined ARG1 goto arg_first
+set "ARG2=%~1"
+goto arg_next
+:arg_first
+set "ARG1=%~1"
+goto arg_next
+:arg_reset
+set "RESET=1"
+:arg_next
+shift
+goto args
+:args_done
+
 :: --- Paths ------------------------------------------------------------------
 set "SHARE=V:"
 set "SHARE_FROM=the generic default, nothing remembered in MRX_SYNC_SHARE yet"
 if defined MRX_SYNC_SHARE set "SHARE=%MRX_SYNC_SHARE%"
 if defined MRX_SYNC_SHARE set "SHARE_FROM=remembered in MRX_SYNC_SHARE"
-if not "%~1"=="" set "SHARE=%~1"
-if not "%~1"=="" set "SHARE_FROM=given as the 1st argument"
+if defined ARG1 set "SHARE=%ARG1%"
+if defined ARG1 set "SHARE_FROM=given as the 1st argument"
 if "%SHARE:~-1%"=="\" set "SHARE=%SHARE:~0,-1%"
 set "PULSEQ=C:\ProgramData\Siemens\Numaris\MriCustomer\CustomerSeq\pulseq"
 set "PULSEQ_FROM=the generic default, nothing remembered in MRX_SYNC_PULSEQ yet"
 if defined MRX_SYNC_PULSEQ set "PULSEQ=%MRX_SYNC_PULSEQ%"
 if defined MRX_SYNC_PULSEQ set "PULSEQ_FROM=remembered in MRX_SYNC_PULSEQ"
-if not "%~2"=="" set "PULSEQ=%~2"
-if not "%~2"=="" set "PULSEQ_FROM=given as the 2nd argument"
+if defined ARG2 set "PULSEQ=%ARG2%"
+if defined ARG2 set "PULSEQ_FROM=given as the 2nd argument"
 if "%PULSEQ:~-1%"=="\" set "PULSEQ=%PULSEQ:~0,-1%"
 
 :: No parentheses around paths here: a ")" in a path would end the block
@@ -74,27 +102,69 @@ set "POSITION=%HOST_CONTROL%\position.txt"
 set "HOST_DATA=%PULSEQ%\data"
 set "UNASSIGNED_SEEN="
 
-:: --- Start: fresh control.txt ------------------------------------------------
+:: --- Start: carry on (or --reset) ----------------------------------------
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "RUN=%%i"
 for %%d in ("%INBOX%" "%STATUS%" "%NET_ROOT%" "%HOST_CONTROL%\archive") do if not exist "%%~d" mkdir "%%~d"
+set "BEAT=0"
+if defined RESET goto start_reset
 
+:: Carry on: control.txt and position.txt stay as they are
+if exist "%CONTROL%" goto start_control_ok
+> "%CONTROL%" echo wait
+call :log no control.txt: created one with "wait"
+:start_control_ok
+if not exist "%CONTROL%" goto start_failed
+if exist "%POSITION%" goto start_position_ok
+echo 0 > "%POSITION%"
+call :log no position.txt: created one with 0
+:start_position_ok
+call :control_lines
+if /i "%LAST%"=="wait" goto start_wait_ok
+:: Append a "wait" without touching the other lines (the interpreter counts them)
+> "%CONTROL%.tmp" (
+    for /f "tokens=1* delims=:" %%a in ('findstr /n "^" "%CONTROL%"') do echo(%%b
+    echo wait
+)
+move /Y "%CONTROL%.tmp" "%CONTROL%" >nul
+call :log the last line of control.txt was not "wait": appended one
+call :control_lines
+:start_wait_ok
+set "POS="
+set /p POS=<"%POSITION%"
+set /a POS=POS+0
+set /a WAIT_INDEX=LINES-1
+if %POS% gtr %WAIT_INDEX% goto start_position_ahead
+set /a UNREAD=WAIT_INDEX-POS
+call :log started, run %RUN%, carrying on: position %POS%, %UNREAD% line(s) of control.txt not read yet
+for /f "tokens=1* delims=:" %%a in ('findstr /n "^" "%CONTROL%"') do if %%a gtr %POS% if %%a lss %LINES% call :log   not read yet, line %%a: %%b
+goto start_done
+
+:start_position_ahead
+call :log started, run %RUN%, carrying on: position %POS%
+call :log WARNING: position %POS% is past the last line of control.txt (the "wait" is line %LINES%, index %WAIT_INDEX%).
+call :log WARNING: changed by hand? Not corrected. Jobs scheduled now are not measured until position.txt is set right.
+goto start_done
+
+:start_reset
+echo.
+echo ============================================================================
+echo  --reset: control.txt is archived and starts again as "wait", position 0.
+echo  Lines not read yet are dropped; the job measured last never gets its data.
+echo ============================================================================
+echo.
 if exist "%CONTROL%" copy /Y "%CONTROL%" "%HOST_CONTROL%\archive\control-%RUN%.txt" >nul
 :: control.txt first: a position of 0 with the old list would measure it again
 > "%CONTROL%" echo wait
 echo 0 > "%POSITION%"
+call :log started, run %RUN%, --reset: control.txt reset (old one in %HOST_CONTROL%\archive)
 
-set "BEAT=0"
-call :log started, run %RUN%, control.txt reset (old one in %HOST_CONTROL%\archive)
+:start_done
 call :log same settings next time: %COMMAND%
 
 :loop
 :: The date is taken every round, so a session that runs past midnight
 :: carries on in the new day's folder.
-set "TODAY="
-set "YESTERDAY="
-for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd; Get-Date (Get-Date).AddDays(-1) -Format yyyyMMdd"') do (
-    if not defined TODAY (set "TODAY=%%i") else set "YESTERDAY=%%i"
-)
+for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd"') do set "TODAY=%%i"
 set "HOST_DAY=%HOST_ROOT%\%TODAY%"
 set "NET_DAY=%NET_ROOT%\%TODAY%"
 if not exist "%HOST_DAY%" mkdir "%HOST_DAY%"
@@ -103,10 +173,8 @@ if not exist "%NET_DAY%" mkdir "%NET_DAY%"
 :: 1) Inbox -> scanner, in name order (the script names files by drop time)
 for /f "delims=" %%F in ('dir /b /a-d /on "%INBOX%\*.seq" 2^>nul') do call :schedule "%%F"
 
-:: 2) Results -> share. Only today's and yesterday's folders are searched;
-::    older date folders are left alone.
-call :collect %YESTERDAY%
-call :collect %TODAY%
+:: 2) Results -> share, by the paths in control.txt
+call :collect
 call :unassigned
 
 :: 3) Status for the script
@@ -155,22 +223,33 @@ move /Y "%CONTROL%.tmp" "%CONTROL%" >nul
 exit /b
 
 :collect
-:: %1: date folder (yyyyMMdd). Moves every finished set from the scanner's
-:: folder of that day to the same folder on the share. A set is finished once
-:: the sequence has put its .seq.done next to it (it moves that one last).
-set "SRC=%HOST_ROOT%\%~1"
-set "DST=%NET_ROOT%\%~1"
-if not exist "%SRC%" exit /b
-for /r "%SRC%" %%F in (*.seq.done *.seq.dup-*.done) do call :collect_set "%%F"
-:: (*.seq.error.part is still being written by the sequence: not matched here)
-for /r "%SRC%" %%F in (*.seq.error) do call :collect_error "%%F"
+:: Looks next to every .seq of control.txt below the scanner's measurement
+:: folder for its results, and moves them to the same relative path on the
+:: share. Lines read long ago cost one "if exist" each.
+:: (eol=| : a line starting with ";" is read too)
+set "SRC=%HOST_ROOT%"
+set "DST=%NET_ROOT%"
+for /f "usebackq eol=| delims=" %%L in ("%CONTROL%") do call :collect_path "%%L"
+exit /b
+
+:collect_path
+:: %1: one line of control.txt. Not a .seq, or not below HOST_ROOT: skipped.
+if /i not "%~x1"==".seq" exit /b
+set "P=%~1"
+call set "REST=%%P:%HOST_ROOT%\=%%"
+if "%REST%"=="%P%" exit /b
+:: The .error on its own and at once (*.error.part is still being written)
+if exist "%P%.error" call :collect_error "%P%.error"
+if exist "%P%.done" call :collect_set "%P%.done"
+:: A duplicate renamed on the scanner whose move stopped halfway
+for %%D in ("%P%.dup-*.done") do call :collect_set "%%~fD"
 exit /b
 
 :collect_set
 :: %1: <name>.seq.done on the scanner. Moves <name>.seq.npy and .scans.npy (a
 :: job without ADCs has none), then the .done. Anything that fails is tried
 :: again next round: the .done stays on the scanner until it is on the share.
-:: Gone already (moved earlier in this round, for /r may list it again)
+:: Gone already (moved earlier in this round: the same path twice in control.txt)
 if not exist "%~1" exit /b
 set "BASE=%~dpn1"
 set "SET_NAME=%~n1"
@@ -221,7 +300,7 @@ exit /b
 :: (load_failed, handover_failed). Copied as .tmp, renamed, then deleted on
 :: the scanner. One already on the share goes there as <name>.seq.dup-<n>.error.
 :: (No parenthesized blocks: a ")" in a name would end them.)
-:: Gone already (moved earlier in this round, for /r may list it again)
+:: Gone already (moved earlier in this round: the same path twice in control.txt)
 if not exist "%~1" exit /b
 set "E=%~1"
 set "E_NAME=%~n1"
@@ -258,6 +337,13 @@ set "UNASSIGNED_SEEN=1"
 call :log data that belongs to no job is in %HOST_DATA%: ExportedData.unassigned.*, not collected
 exit /b
 
+:control_lines
+:: LINES: the number of lines of control.txt, LAST: the last one
+set "LINES=0"
+set "LAST="
+for /f "tokens=1* delims=:" %%a in ('findstr /n "^" "%CONTROL%"') do set "LINES=%%a" & set "LAST=%%b"
+exit /b
+
 :publish
 :: %1: file to copy, %2: name in the status folder. Copied, then renamed, so
 :: the script never reads half a file.
@@ -268,6 +354,11 @@ exit /b
 echo [%date% %time:~0,8%] %*
 >> "%STATUS%\sync.log" echo [%date% %time:~0,8%] %*
 exit /b
+
+:start_failed
+echo Could not create %CONTROL%
+pause
+exit /b 1
 
 :no_share
 echo Share not found: %SHARE%

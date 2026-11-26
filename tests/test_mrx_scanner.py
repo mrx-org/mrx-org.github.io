@@ -298,18 +298,94 @@ def test_retry_measure_and_upload(tmp_path):
     asyncio.run(go())
 
 
-def test_sync_bat_restart_schedules_again(tmp_path):
+def count_measurements(monkeypatch):
+    """The names of the .seq files the simulated scanner measured, in order."""
+    measured = []
+    real = ms.write_fake_result
+
+    def fake(seq, *args, **kwargs):
+        measured.append(seq.name)
+        real(seq, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "write_fake_result", fake)
+    return measured
+
+
+def test_sync_bat_reset_schedules_again(tmp_path):
     engine, _, scanner = make(tmp_path, jobs=2, duration=1.0)
 
     async def go():
         await run_until(engine, lambda: "measuring" in states(engine) and "scheduled" in states(engine))
         scheduled = next(job for job in engine.jobs.values() if job.state == "scheduled")
         await run_until(engine, lambda: scheduled.line > 0)  # in control.txt
-        scanner.restart()
+        scanner.restart(reset=True)
+        assert scanner.lines == [] and scanner.position == 0
         await run_until(engine, lambda: scheduled.state != "scheduled" or scheduled.line == 1)
         await run_until(engine, lambda: all(s == "done" for s in states(engine)), timeout=15)
 
     asyncio.run(go())
+
+
+def test_sync_bat_restart_carries_on(tmp_path, monkeypatch):
+    """Stopped and started again while a job is measured: its data arrives, the
+    jobs not yet read are measured after it, and nothing twice."""
+    engine, _, scanner = make(tmp_path, jobs=3, duration=0.5)
+    measured = count_measurements(monkeypatch)
+
+    async def go():
+        await run_until(engine, lambda: "measuring" in states(engine) and "scheduled" in states(engine))
+        scheduled = next(job for job in engine.jobs.values() if job.state == "scheduled")
+        await run_until(engine, lambda: scheduled.line > 0)
+        lines, position = list(scanner.lines), scanner.position
+        scanner.restart()
+        assert scanner.lines == lines and scanner.position == position
+        await run_until(engine, lambda: all(s == "done" for s in states(engine)), timeout=15)
+
+    asyncio.run(go())
+    jobs = sorted(engine.jobs.values(), key=lambda job: job.created)
+    assert sorted(measured) == sorted(job.file for job in jobs)  # each once
+    assert [job.line for job in jobs] == [1, 2, 3]  # never dropped again
+    assert not any(job.priority for job in jobs)
+    log = "".join(path.read_text() for path in (tmp_path / "logs").glob("*.jsonl"))
+    assert "carrying on with control.txt" in log and "--reset" not in log
+
+
+def test_sync_bat_restart_keeps_a_manual_line(tmp_path, monkeypatch):
+    """A .seq put into control.txt by hand and not read yet is still measured
+    after a restart."""
+    engine, _, scanner = make(tmp_path, jobs=1, duration=0.5)
+    measured = count_measurements(monkeypatch)
+    day = scanner.today()
+    manual = tmp_path / "share" / "measurement" / day / "manual.seq"
+    manual.parent.mkdir(parents=True, exist_ok=True)
+    manual.write_text(ms.demo_seq(2, 8, 0.05))
+
+    async def go():
+        await run_until(engine, lambda: states(engine) == ["measuring"])
+        scanner.lines.append("{}\\{}\\manual.seq".format(scanner.HOST, day))
+        scanner.restart()
+        assert scanner.lines[-1].endswith("manual.seq")
+        await run_until(engine, lambda: "manual.seq" in measured)
+
+    asyncio.run(go())
+    assert measured.count("manual.seq") == 1
+
+
+def test_job_measured_past_midnight_is_collected(tmp_path, monkeypatch):
+    engine, _, scanner = make(tmp_path, jobs=2, duration=0.3)
+    days = iter(["20261126"] * 1000)
+    monkeypatch.setattr(ms.SimulatedScanner, "today", staticmethod(lambda: next(days)))
+
+    async def go():
+        nonlocal days
+        await run_until(engine, lambda: "measuring" in states(engine))
+        days = iter(lambda: "20261127", None)  # midnight while it is measured
+        await run_until(engine, lambda: all(s == "done" for s in states(engine)), timeout=15)
+
+    asyncio.run(go())
+    first, second = sorted(engine.jobs.values(), key=lambda job: job.created)
+    assert first.day == "20261126" and second.day == "20261127"
+    assert Path(first.npy).parent.name == "20261126"
 
 
 def test_sync_bat_offline_is_noticed(tmp_path, monkeypatch):
