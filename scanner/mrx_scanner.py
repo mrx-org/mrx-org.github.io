@@ -432,13 +432,20 @@ class SimulatedScanner:
         self.current: dict | None = None
         self.restart()
 
-    def restart(self) -> None:
-        """What a restart of `sync.bat` does: a fresh `control.txt`. A
-        measurement in progress goes on."""
+    def restart(self, reset: bool = False) -> None:
+        """What a restart of `sync.bat` does: a new run, `control.txt` and the
+        position stay as they are. With `reset` (`sync.bat --reset`) it starts
+        a fresh `control.txt` at position 0. A measurement in progress goes on."""
         self.run = datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
-        self.lines: list[str] = []
-        self.position = 0
+        if reset or not hasattr(self, "lines"):
+            self.lines: list[str] = []
+            self.position = 0
         self._publish()
+
+    @staticmethod
+    def today() -> str:
+        """The scanner PC's date folder (a method, so tests can move midnight)."""
+        return datetime.now().strftime("%Y%m%d")
 
     def abort(self) -> bool:
         """The supervisor stops the measurement: about half of it is written,
@@ -449,7 +456,7 @@ class SimulatedScanner:
         return True
 
     def tick(self) -> None:
-        today = datetime.now().strftime("%Y%m%d")
+        today = self.today()
         for seq in sorted(self.share.inbox.glob("*.seq")):
             if not any(PureWindowsPath(line).name == seq.name for line in self.lines):
                 self.lines.append("{}\\{}\\{}".format(self.HOST, today, seq.name))
@@ -490,7 +497,7 @@ class SimulatedScanner:
         status = self.share.status_dir
         write_atomic(status / "control.txt", ("\r\n".join(self.lines + [WAIT]) + "\r\n").encode())
         write_atomic(status / "position.txt", "{} \r\n".format(self.position).encode())
-        today = datetime.now().strftime("%Y%m%d")
+        today = self.today()
         write_atomic(status / "heartbeat.txt", "{} {} {}\r\n".format(self.run, self.beat, today).encode())
 
 
@@ -1011,15 +1018,27 @@ class Engine:
                     )
 
     def scanner_restarted(self, status: ScannerStatus) -> None:
-        """`sync.bat` started again with a fresh `control.txt`: what was dropped
-        but not read is no longer scheduled."""
-        self.log("sync_bat.restarted", "sync.bat restarted: control.txt is new", level="warning")
-        for job in self.jobs.values():
-            if job.on_scanner and not job.read and not self.share.in_inbox(job.file) and status.find(job.file) is None:
-                job.on_scanner = False
-                if job.state == "scheduled":
-                    job.priority = True
-                    self.set(job, "ready", "sync.bat restarted before it was measured: scheduled again")
+        """`sync.bat` started again. It normally carries on with the same
+        `control.txt`; only `sync.bat --reset` starts a fresh one, and then what
+        was dropped but not read is no longer scheduled: it is dropped again."""
+        lost = [
+            job
+            for job in self.jobs.values()
+            if job.on_scanner and not job.read and not self.share.in_inbox(job.file) and status.find(job.file) is None
+        ]
+        if lost:
+            self.log(
+                "sync_bat.restarted",
+                "sync.bat restarted with a fresh control.txt (--reset): {} job(s) scheduled again".format(len(lost)),
+                level="warning",
+            )
+        else:
+            self.log("sync_bat.restarted", "sync.bat restarted, carrying on with control.txt at position {}".format(status.position))
+        for job in lost:
+            job.on_scanner = False
+            if job.state == "scheduled":
+                job.priority = True
+                self.set(job, "ready", "sync.bat restarted with a fresh control.txt before it was measured: scheduled again")
 
     async def process(self, job: Job) -> None:
         """Check the job's `.seq.done` and `.seq.npy` and upload the signal."""
@@ -1252,7 +1271,8 @@ class ScannerApp(App):
         Binding("f", "toggle_finished", "Hide finished"),
         Binding("t", "copy_token", "Copy token"),
         Binding("a", "sim_abort", "Sim: abort"),
-        Binding("s", "sim_restart", "Sim: restart sync.bat"),
+        Binding("s", "sim_restart(False)", "Sim: restart sync.bat"),
+        Binding("r", "sim_restart(True)", "Sim: sync.bat --reset"),
         Binding("n", "demo_job", "Demo: new job"),
         Binding("q", "quit", "Quit"),
     ]
@@ -1500,10 +1520,10 @@ class ScannerApp(App):
         if self.engine.scanner is not None and self.engine.scanner.abort():
             self.notify("simulated: the supervisor stopped the measurement")
 
-    def action_sim_restart(self) -> None:
+    def action_sim_restart(self, reset: bool) -> None:
         if self.engine.scanner is not None:
-            self.engine.scanner.restart()
-            self.notify("simulated: sync.bat restarted")
+            self.engine.scanner.restart(reset)
+            self.notify("simulated: sync.bat --reset" if reset else "simulated: sync.bat restarted")
 
     def action_demo_job(self) -> None:
         if isinstance(self.engine.gateway, DemoGateway):
