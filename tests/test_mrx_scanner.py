@@ -106,18 +106,27 @@ def test_read_and_check_done(tmp_path):
             ms.check_done({**done, **bad}, "a.seq")
 
 
-def test_fake_result_has_the_scanner_layout(tmp_path):
+def test_result_path_keeps_only_the_signal_next_to_the_seq(tmp_path):
+    seq = tmp_path / "20261201" / "a.seq"
+    assert ms.result_path(seq, ".npy") == tmp_path / "20261201" / "a.seq.npy"
+    for suffix in (".scans.npy", ".done", ".error", ".signal.npy", ".dup-1.npy"):
+        assert ms.result_path(seq, suffix) == tmp_path / "20261201" / "sync" / ("a.seq" + suffix)
+    assert ms.Share(tmp_path).result("20261201", "a.seq", ".done") == tmp_path / "measurement" / "20261201" / "sync" / "a.seq.done"
+
+
+def test_fake_result_has_the_share_layout(tmp_path):
     seq = tmp_path / "a.seq"
     ms.write_fake_result(seq, [16, 32], 3, "aborted", rows=20)
     signal = np.load(tmp_path / "a.seq.npy")
-    scans = np.load(tmp_path / "a.seq.scans.npy")
+    scans = np.load(tmp_path / "sync" / "a.seq.scans.npy")
     assert signal.shape == (20, 3) and signal.dtype == np.complex64
     assert scans.dtype == ms.SCANS_DTYPE and scans.dtype.itemsize == 42  # packed
     assert list(scans["offset"]) == [0, 16] and list(scans["n"]) == [16, 4]
-    assert ms.read_done(tmp_path / "a.seq.done")["status"] == "aborted"
+    assert ms.read_done(tmp_path / "sync" / "a.seq.done")["status"] == "aborted"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["a.seq.npy", "sync"]
     ms.write_fake_result(tmp_path / "b.seq", [], 3)
     assert not (tmp_path / "b.seq.npy").exists()
-    assert ms.read_done(tmp_path / "b.seq.done")["status"] == "empty"
+    assert ms.read_done(tmp_path / "sync" / "b.seq.done")["status"] == "empty"
 
 
 def test_status_finds_lines_and_dates():
@@ -242,6 +251,9 @@ def test_read_error(tmp_path):
     assert ms.read_error(path) == "the interpreter could not load the sequence: unknown section [FOO]"
     path.write_text("handover_failed: access denied\n")
     assert ms.read_error(path).startswith("the sequence could not be handed over")
+    path.write_text("run_id_mismatch: run_id 7 in the .done, expected 9\n")
+    assert ms.read_error(path).startswith("the data that arrived belong to another measurement")
+    assert ms.read_error(path).endswith(": run_id 7 in the .done, expected 9")
     path.write_text("something else\n")
     assert ms.read_error(path) == "the scanner did not measure it: something else"
 
@@ -385,7 +397,7 @@ def test_job_measured_past_midnight_is_collected(tmp_path, monkeypatch):
     asyncio.run(go())
     first, second = sorted(engine.jobs.values(), key=lambda job: job.created)
     assert first.day == "20261126" and second.day == "20261127"
-    assert Path(first.npy).parent.name == "20261126"
+    assert "20261126" in Path(first.npy).parts
 
 
 def test_sync_bat_offline_is_noticed(tmp_path, monkeypatch):
