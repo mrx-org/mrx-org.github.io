@@ -179,11 +179,11 @@ def demo_seq(adcs: int, samples: int, duration: float) -> str:
 # =============================================================================
 # What the scanner leaves: `<name>.seq.npy`, `.seq.scans.npy`, `.seq.done`
 # =============================================================================
-# Next to every measured `.seq` the sequence puts the ICE program's files (see
-# `docs/scanner-script-notes.md` in the pulseq_zero_va repo). On the share,
-# `sync.bat` keeps only the `.seq` and its signal in the measurement folder, so
-# a person can find their way there; everything else of the set goes into
-# `sync\\` next to them (`result_path`):
+# For every measured `.seq` the sequence leaves the ICE program's files (see
+# `docs/scanner-script-notes.md` in the pulseq_zero_va repo): only the signal
+# next to the `.seq`, so a person can find their way in the measurement folder,
+# everything else in `sync\\` beside them (`result_path`). `sync.bat` moves them
+# to the same places on the share:
 #   <name>.seq.npy        the signal, complex64 `(samples, coils)`: row k is
 #                         sample k of every coil, the scans in the order they
 #                         came. A long ADC is split into several scans, whose
