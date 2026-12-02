@@ -86,8 +86,8 @@ SYNC_IDLE = 5.0  # seconds
 # long means it is not running.
 SYNC_BAT_TIMEOUT = 15.0  # seconds
 # A job measured before another whose data has been on the share this long,
-# without data of its own, never gets any: the sequence gave up waiting for the
-# ICE program (60 s after the next prep began) and left nothing.
+# without data of its own, never gets any: the ICE program delivered nothing,
+# and the sequence gave up waiting for it (60 s after the next prep began).
 LOST_AFTER = 30.0  # seconds
 
 FINAL = frozenset({"done", "cancelled", "failed", "expired"})
@@ -440,7 +440,8 @@ class SimulatedScanner:
     folder with the share's layout, for `--simulate`. Every `tick` is one round
     of `sync.bat`; a measurement takes the sequence's `TotalDuration` (or
     `duration`) and then writes noise as its `.seq.npy`, `.seq.scans.npy` and
-    `.seq.done`. (The real ones arrive only with the next prep; here at once.)"""
+    `.seq.done`, as the ICE program does when the measurement ends. (If it
+    cannot, the real ones arrive only with the next prep.)"""
 
     HOST = r"C:\ProgramData\Siemens\Numaris\MriCustomer\CustomerSeq\pulseq\seq-files\measurement"
 
