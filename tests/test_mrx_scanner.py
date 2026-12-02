@@ -251,6 +251,9 @@ def test_read_error(tmp_path):
     assert ms.read_error(path) == "the interpreter could not load the sequence: unknown section [FOO]"
     path.write_text("handover_failed: access denied\n")
     assert ms.read_error(path).startswith("the sequence could not be handed over")
+    path.write_text("run_id_mismatch: run_id 7 in the .done, expected 9\n")
+    assert ms.read_error(path).startswith("the data that arrived belong to another measurement")
+    assert ms.read_error(path).endswith(": run_id 7 in the .done, expected 9")
     path.write_text("something else\n")
     assert ms.read_error(path) == "the scanner did not measure it: something else"
 

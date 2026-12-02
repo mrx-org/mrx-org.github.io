@@ -193,7 +193,7 @@ def demo_seq(adcs: int, samples: int, duration: float) -> str:
 #   <name>.seq.scans.npy  one record per scan (`SCANS_DTYPE`), not read here
 #   <name>.seq.done       written last: the set is complete. `<key> <value>`
 #                         lines: format, status, scans, rows, channels,
-#                         skipped_scans.
+#                         skipped_scans, run_id, channel_ids (not read here).
 # Also in `sync\\`: `<name>.seq.error` (not measured), the script's
 # `<name>.seq.signal.npy` and duplicates (`<name>.seq.dup-<n>.*`).
 
@@ -233,10 +233,12 @@ def read_done(path: Path) -> dict | None:
 
 # `<name>.seq.error`: the sequence did not measure the job. Written at the
 # prep that read its line, so before any `.done` - which, if it comes at all,
-# says `status empty` (the placeholder that ran instead).
+# says `status empty` (the placeholder that ran instead). Or, `run_id_mismatch`:
+# the data that arrived had another run ID, so they were not taken for the job.
 ERROR_REASONS = {
     "load_failed": "the interpreter could not load the sequence",
-    "handover_failed": "the sequence could not be handed over to the scanner (copy to external.seq failed)",
+    "handover_failed": "the sequence could not be handed over to the scanner (writing external.runid or external.seq failed)",
+    "run_id_mismatch": "the data that arrived belong to another measurement (measured by hand in between?) and were not taken",
 }
 
 
