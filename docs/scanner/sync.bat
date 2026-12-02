@@ -10,13 +10,16 @@
 ::               measurement folder, its results are looked for next to it, by
 ::               path (so a job measured past midnight is found in its own
 ::               day's folder). A set is moved once its <name>.seq.done is
-::               there, to the same relative path on the share:
-::               <name>.seq.npy and <name>.seq.scans.npy first, the .seq.done
-::               last. A set on the share is complete once its .seq.done is.
+::               there, to the same relative path on the share. Next to the .seq
+::               there go only the signal <name>.seq.npy, everything else into
+::               sync\ beside it, so the folder stays easy to read:
+::               <name>.seq.npy and sync\<name>.seq.scans.npy first,
+::               sync\<name>.seq.done last. A set on the share is complete
+::               once its .seq.done is.
 ::               A <name>.seq.error (the sequence could not measure the job) is
-::               moved on its own, at once: a .done may follow much later or
-::               never. A set or .error whose name is already on the share is
-::               moved there as <name>.seq.dup-<n>.* and reported.
+::               moved on its own, at once, to sync\: a .done may follow much
+::               later or never. A set or .error whose name is already on the
+::               share is moved to sync\ as <name>.seq.dup-<n>.* and reported.
 ::   3. status : control.txt, position.txt and a heartbeat are copied to
 ::               V:\status, so the PC with the script knows what the scanner does.
 ::
@@ -242,13 +245,15 @@ if "%REST%"=="%P%" exit /b
 if exist "%P%.error" call :collect_error "%P%.error"
 if exist "%P%.done" call :collect_set "%P%.done"
 :: A duplicate renamed on the scanner whose move stopped halfway
-for %%D in ("%P%.dup-*.done") do call :collect_set "%%~fD"
+for %%D in ("%P%.dup-*.done") do call :collect_set "%%~fD" dup
 exit /b
 
 :collect_set
-:: %1: <name>.seq.done on the scanner. Moves <name>.seq.npy and .scans.npy (a
-:: job without ADCs has none), then the .done. Anything that fails is tried
-:: again next round: the .done stays on the scanner until it is on the share.
+:: %1: <name>.seq.done on the scanner, %2: "dup" for a duplicate. Moves
+:: <name>.seq.npy next to the .seq on the share (a duplicate's into sync\)
+:: and .scans.npy into sync\ (a job without ADCs has none), then the .done
+:: into sync\. Anything that fails is tried again next round: the .done stays
+:: on the scanner until it is on the share.
 :: Gone already (moved earlier in this round: the same path twice in control.txt)
 if not exist "%~1" exit /b
 set "BASE=%~dpn1"
@@ -256,20 +261,27 @@ set "SET_NAME=%~n1"
 set "SET_DIR=%~dp1"
 call set "T=%%BASE:%SRC%=%DST%%%"
 for %%T in ("%T%") do set "T_DIR=%%~dpT"
+:: sync\ next to the .seq on the share, and the set's name there
+set "T_SYNC=%T_DIR%sync"
+set "S=%T_DIR%sync\%SET_NAME%"
+set "SIGNAL_DIR=%T_DIR:~0,-1%"
+if /i "%~2"=="dup" set "SIGNAL_DIR=%T_SYNC%"
 set "STATUS_WORD=?"
 for /f "usebackq tokens=1,2" %%a in ("%~1") do if /i "%%a"=="status" set "STATUS_WORD=%%b"
 :: Already on the share: the same file was scheduled twice. Kept, as a
 :: duplicate (see collect_set_duplicate).
 :: (No parenthesized blocks below: a ")" in a name would end them.)
-if exist "%T%.done" goto collect_set_duplicate
-if not exist "%T_DIR%" mkdir "%T_DIR%"
-robocopy "%SET_DIR:~0,-1%" "%T_DIR:~0,-1%" "%SET_NAME%.npy" "%SET_NAME%.scans.npy" /MOV /IS /Z /R:2 /W:2 /NJH /NJS /NDL /NFL /NP >nul
+if exist "%S%.done" goto collect_set_duplicate
+if not exist "%T_SYNC%" mkdir "%T_SYNC%"
+robocopy "%SET_DIR:~0,-1%" "%SIGNAL_DIR%" "%SET_NAME%.npy" /MOV /IS /Z /R:2 /W:2 /NJH /NJS /NDL /NFL /NP >nul
+if errorlevel 8 goto collect_set_failed
+robocopy "%SET_DIR:~0,-1%" "%T_SYNC%" "%SET_NAME%.scans.npy" /MOV /IS /Z /R:2 /W:2 /NJH /NJS /NDL /NFL /NP >nul
 if errorlevel 8 goto collect_set_failed
 if exist "%BASE%.npy" goto collect_set_wait
 if exist "%BASE%.scans.npy" goto collect_set_wait
 :: The .done last, under a temporary name, so the script never reads half of it
-copy /Y "%~1" "%T%.done.tmp" >nul 2>&1 || goto collect_set_wait
-move /Y "%T%.done.tmp" "%T%.done" >nul || goto collect_set_wait
+copy /Y "%~1" "%S%.done.tmp" >nul 2>&1 || goto collect_set_wait
+move /Y "%S%.done.tmp" "%S%.done" >nul || goto collect_set_wait
 del /F /Q "%~1" 2>nul
 call :log result %SET_NAME% (%STATUS_WORD%)
 exit /b
@@ -281,24 +293,26 @@ call :log copying %SET_NAME% to the share failed, trying again next round
 exit /b
 :collect_set_duplicate
 :: Renamed on the scanner to <name>.seq.dup-<n>.*, with the first <n> free on
-:: both sides, the .done last, and then collected under that name. If this
-:: stops halfway, the renamed set is taken up again next round.
+:: both sides, the .done last, and then collected under that name, all of it
+:: into sync\. If this stops halfway, the renamed set is taken up again next
+:: round.
 set /a N=0
 :collect_set_dup_next
 set /a N+=1
-if exist "%T%.dup-%N%.done" goto collect_set_dup_next
+if exist "%S%.dup-%N%.done" goto collect_set_dup_next
 if exist "%BASE%.dup-%N%.done" goto collect_set_dup_next
 ren "%BASE%.npy" "%SET_NAME%.dup-%N%.npy" 2>nul
 ren "%BASE%.scans.npy" "%SET_NAME%.dup-%N%.scans.npy" 2>nul
 ren "%~1" "%SET_NAME%.dup-%N%.done" || goto collect_set_wait
 call :log %SET_NAME% is already on the share: scheduled twice, this one goes there as %SET_NAME%.dup-%N%
-call :collect_set "%SET_DIR%%SET_NAME%.dup-%N%.done"
+call :collect_set "%SET_DIR%%SET_NAME%.dup-%N%.done" dup
 exit /b
 
 :collect_error
 :: %1: <name>.seq.error on the scanner: the sequence did not measure the job
-:: (load_failed, handover_failed). Copied as .tmp, renamed, then deleted on
-:: the scanner. One already on the share goes there as <name>.seq.dup-<n>.error.
+:: (load_failed, handover_failed). Copied as .tmp into sync\ next to the .seq
+:: on the share, renamed, then deleted on the scanner. One already on the
+:: share goes there as sync\<name>.seq.dup-<n>.error.
 :: (No parenthesized blocks: a ")" in a name would end them.)
 :: Gone already (moved earlier in this round: the same path twice in control.txt)
 if not exist "%~1" exit /b
@@ -306,6 +320,8 @@ set "E=%~1"
 set "E_NAME=%~n1"
 call set "T=%%E:%SRC%=%DST%%%"
 for %%T in ("%T%") do set "T_DIR=%%~dpT"
+set "T_DIR=%T_DIR%sync\"
+set "T=%T_DIR%%E_NAME%.error"
 set "T_BASE=%T:~0,-6%"
 if not exist "%T%" goto collect_error_copy
 set /a N=0

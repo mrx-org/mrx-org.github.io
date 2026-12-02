@@ -17,7 +17,8 @@ the mcp-gateway repo, and the pipeline in `docs/scan/design.md`.
 In short: the script downloads every job at once, drops one at a time (or
 `--lookahead`) into the share's `inbox\\`, from where `sync.bat` puts it into
 `control.txt`, reads what the scanner does from the share's `status\\`, and
-uploads each job's signal (`<name>.seq.npy`) once its `<name>.seq.done` is there.
+uploads each job's signal (`<name>.seq.npy`) once its `sync\\<name>.seq.done` is
+there.
 
 This file lives only here, next to the session page on anyfield.net
 (`docs/scanner/`), which hands it out with a session's secrets filled in. The
@@ -179,7 +180,10 @@ def demo_seq(adcs: int, samples: int, duration: float) -> str:
 # What the scanner leaves: `<name>.seq.npy`, `.seq.scans.npy`, `.seq.done`
 # =============================================================================
 # Next to every measured `.seq` the sequence puts the ICE program's files (see
-# `docs/scanner-script-notes.md` in the pulseq_zero_va repo):
+# `docs/scanner-script-notes.md` in the pulseq_zero_va repo). On the share,
+# `sync.bat` keeps only the `.seq` and its signal in the measurement folder, so
+# a person can find their way there; everything else of the set goes into
+# `sync\\` next to them (`result_path`):
 #   <name>.seq.npy        the signal, complex64 `(samples, coils)`: row k is
 #                         sample k of every coil, the scans in the order they
 #                         came. A long ADC is split into several scans, whose
@@ -190,6 +194,19 @@ def demo_seq(adcs: int, samples: int, duration: float) -> str:
 #   <name>.seq.done       written last: the set is complete. `<key> <value>`
 #                         lines: format, status, scans, rows, channels,
 #                         skipped_scans.
+# Also in `sync\\`: `<name>.seq.error` (not measured), the script's
+# `<name>.seq.signal.npy` and duplicates (`<name>.seq.dup-<n>.*`).
+
+SYNC_DIR = "sync"  # next to the .seq on the share: everything but the .seq and its signal
+
+
+def result_path(seq: Path, suffix: str) -> Path:
+    """Where the file `<seq><suffix>` of a set is on the share: the signal
+    (`.npy`) next to the `.seq`, everything else in `sync\\` beside it."""
+    if suffix == ".npy":
+        return seq.with_name(seq.name + suffix)
+    return seq.parent / SYNC_DIR / (seq.name + suffix)
+
 
 DONE_FORMAT = "1"
 DONE_STATUSES = ("complete", "aborted", "empty", "failed")
@@ -283,10 +300,12 @@ def save_npy(path: Path, array: np.ndarray) -> None:
 
 
 def write_fake_result(seq: Path, adc_counts: list[int], coils: int, status: str = "complete", rows: int | None = None, rng=None) -> None:
-    """Noise as the sequence leaves the ICE program's files next to `seq`,
-    which the simulated scanner writes in place of a measurement. `rows` cuts
-    the signal short (an abort); a sequence without ADCs leaves only a `.done`."""
+    """Noise as `sync.bat` leaves the ICE program's files on the share for
+    `seq`, which the simulated scanner writes in place of a measurement. `rows`
+    cuts the signal short (an abort); a sequence without ADCs leaves only a
+    `.done`."""
     rng = rng or np.random.default_rng()
+    result_path(seq, ".done").parent.mkdir(parents=True, exist_ok=True)
     rows = sum(adc_counts) if rows is None else rows
     if not adc_counts:
         status, rows = "empty", 0
@@ -300,10 +319,10 @@ def write_fake_result(seq: Path, adc_counts: list[int], coils: int, status: str 
                 break
             scans.append((offset, min(n, rows - offset), 0, k + 1, 0, k) + (0,) * 8)
             offset += n
-        save_npy(seq.with_name(seq.name + ".npy"), signal)
-        save_npy(seq.with_name(seq.name + ".scans.npy"), np.array(scans, dtype=SCANS_DTYPE))
+        save_npy(result_path(seq, ".npy"), signal)
+        save_npy(result_path(seq, ".scans.npy"), np.array(scans, dtype=SCANS_DTYPE))
     done = "format {}\nstatus {}\nscans {}\nrows {}\nchannels {}\nskipped_scans 0\n".format(DONE_FORMAT, status, len(scans), rows, coils)
-    write_atomic(seq.with_name(seq.name + ".done"), done.encode())
+    write_atomic(result_path(seq, ".done"), done.encode())
 
 
 def write_atomic(path: Path, data: bytes) -> None:
@@ -347,7 +366,7 @@ def clock(seconds: float) -> str:
 # The share: inbox, status, measurement
 # =============================================================================
 # See `docs/scan/scanner-setup.md`. The script writes only into `inbox\\` (and
-# a conjugated signal next to the `.seq.npy`); everything else is `sync.bat`'s.
+# a conjugated or cut signal into `sync\\`); everything else is `sync.bat`'s.
 
 
 @dataclass
@@ -409,8 +428,9 @@ class Share:
             return None
 
     def result(self, day: str, name: str, suffix: str) -> Path:
-        """A file of the `.seq` called `name`: `.npy`, `.scans.npy` or `.done`."""
-        return self.measurement / day / (name + suffix)
+        """A file of the `.seq` called `name`: `.npy`, `.scans.npy`, `.done`,
+        `.error` or `.signal.npy` (see `result_path`)."""
+        return result_path(self.measurement / day / name, suffix)
 
 
 class SimulatedScanner:
@@ -477,7 +497,9 @@ class SimulatedScanner:
             except ValueError as e:
                 # As the sequence does: a `.error`, then the placeholder (no
                 # ADC) is measured in its place, which ends in `status empty`
-                write_atomic(seq.with_name(seq.name + ".error"), "load_failed: {}\r\n".format(e).encode())
+                error = result_path(seq, ".error")
+                error.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(error, "load_failed: {}\r\n".format(e).encode())
                 counts, duration = [], 0.1
             self.current = {"seq": seq, "counts": counts, "end": time.monotonic() + duration}
         self._publish()
@@ -1057,7 +1079,7 @@ class Engine:
     def _convert(self, job: Job) -> tuple[int, int] | None:
         """Check what the scanner left for the job and set `job.npy` to the
         signal to upload: the `.seq.npy` itself, or - conjugated or cut to
-        whole ADCs - a `.seq.signal.npy` next to it. Returns `(ADCs measured,
+        whole ADCs - a `.seq.signal.npy` in `sync\\`. Returns `(ADCs measured,
         ADCs in the sequence)` if the measurement was aborted."""
         counts = adc_sample_counts(self.seq_path(job).read_text(encoding="utf-8", errors="replace"))
         done = read_done(self.share.result(job.day, job.file, ".done"))
@@ -1085,7 +1107,7 @@ class Engine:
             signal = np.ascontiguousarray(signal)
             if CONJUGATE:
                 np.conjugate(signal, out=signal)
-            path = path.with_name(job.file + ".signal.npy")
+            path = self.share.result(job.day, job.file, ".signal.npy")
             save_npy(path, signal)
         job.npy, job.shape, job.partial = str(path), list(signal.shape), partial is not None
         return partial
